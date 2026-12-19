@@ -1,0 +1,6 @@
+built dist/linux-amd64/scriptmesh
+built dist/linux-arm64/scriptmesh
+built dist/darwin-amd64/scriptmesh
+built dist/darwin-arm64/scriptmesh
+built dist/windows-amd64/scriptmesh.exe
+built dist/windows-arm64/scriptmesh.exe

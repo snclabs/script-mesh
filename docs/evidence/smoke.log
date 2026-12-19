@@ -1,0 +1,12 @@
+ok    run 1: the map does not run it alone yet (exit 3)
+ok    run 2: the map does not run it alone yet (exit 3)
+ok    run 3: done by ScriptMesh alone (exit 0)
+ok    both steps were run from the map
+ok    the scripts really ran
+ok    explain shows three trusted edges
+ok    graph prints Mermaid
+ok    stats: one run alone, 500 tokens saved
+ok    a taught template runs with a new value
+ok    an unsafe value is not put into a script
+ok    forget removes an intent
+smoke: all checks passed
