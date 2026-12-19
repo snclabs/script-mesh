@@ -183,8 +183,12 @@ func TestConditionalBranch(t *testing.T) {
 	if e := it.Next(pull, "exit:0"); e == nil || m.Nodes[e.To].Script != "make build" {
 		t.Fatal("the normal branch was lost")
 	}
-	if Classify(m.Nodes[pull].Checks, 1, "CONFLICT in x") != "exit:1:conflict" || Classify(m.Nodes[pull].Checks, 1, "network down") != "exit:1" {
+	if Classify(m.Nodes[pull].Checks, 1, "CONFLICT in x", nil) != "exit:1:conflict" {
 		t.Fatal("check not kept on the node")
+	}
+	// Another failure with the same exit code is another condition.
+	if other := Classify(m.Nodes[pull].Checks, 1, "network down", nil); !strings.HasPrefix(other, "exit:1:~") || it.Next(pull, other) != nil {
+		t.Fatalf("another failure took the conflict branch: %s", other)
 	}
 	// The shared node "make build" has one identity.
 	if m.Stats().Nodes != 3 {

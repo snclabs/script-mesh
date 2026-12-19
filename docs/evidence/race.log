@@ -1,5 +1,6 @@
-ok  	github.com/snclabs/script-mesh/internal/mcp	1.084s
-ok  	github.com/snclabs/script-mesh/internal/mesh	1.056s
-ok  	github.com/snclabs/script-mesh/internal/runner	3.338s
-ok  	github.com/snclabs/script-mesh/internal/session	1.103s
+?   	github.com/snclabs/script-mesh/cmd/scriptmesh	[no test files]
+ok  	github.com/snclabs/script-mesh/internal/mcp	1.087s
+ok  	github.com/snclabs/script-mesh/internal/mesh	1.068s
+ok  	github.com/snclabs/script-mesh/internal/runner	3.337s
+ok  	github.com/snclabs/script-mesh/internal/session	1.476s
 ok  	github.com/snclabs/script-mesh/internal/store	1.526s

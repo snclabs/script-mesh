@@ -21,6 +21,9 @@ type PlanBranch struct {
 	Then    string `json:"then"`    // a node id, "END", or "AI" when unknown
 	Seen    int    `json:"seen"`    // how often this was observed
 	Trusted bool   `json:"trusted"` // replayed by ScriptMesh; otherwise the AI does it
+	// Meaning says what a failure signature stands for: the error message
+	// it was made from.
+	Meaning string `json:"meaning,omitempty"`
 }
 
 // Plan is the layout of one intent's pipeline: what ScriptMesh will run for
@@ -41,14 +44,50 @@ type Plan struct {
 	AvgTokens int64             `json:"avg_ai_tokens,omitempty"`
 }
 
-func (it *Intent) branches(from string) []PlanBranch {
+// meaning is what a condition stands for when its name does not say.
+func (m *Mesh) meaning(es *EdgeSet) string {
+	if _, ok := generic(es.Cond); ok {
+		if n := m.Nodes[es.From]; n != nil {
+			return n.Signals[es.Cond]
+		}
+	}
+	if es.CatchAll {
+		return "any other failure with this exit code"
+	}
+	return ""
+}
+
+// condText is a condition as written on an arrow.
+func (m *Mesh) condText(es *EdgeSet) string {
+	switch es.Cond {
+	case "":
+		return ""
+	case "exit:0":
+		return "ok"
+	}
+	if g, ok := generic(es.Cond); ok {
+		if sig := m.meaning(es); sig != "" {
+			if i := strings.LastIndex(sig, " | "); i >= 0 {
+				sig = sig[i+3:]
+			}
+			return g + " · " + short(sig, 48)
+		}
+		return es.Cond
+	}
+	if es.CatchAll {
+		return es.Cond + " · any other"
+	}
+	return es.Cond
+}
+
+func (m *Mesh) branches(it *Intent, from string) []PlanBranch {
 	var out []PlanBranch
 	for _, es := range it.Edges {
 		if es.From != from {
 			continue
 		}
 		for _, e := range es.To {
-			out = append(out, PlanBranch{When: es.Cond, Then: e.To, Seen: e.Seen, Trusted: e.Trusted})
+			out = append(out, PlanBranch{When: es.Cond, Then: e.To, Seen: e.Seen, Trusted: e.Trusted, Meaning: m.meaning(es)})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -65,7 +104,7 @@ func (it *Intent) branches(from string) []PlanBranch {
 func (m *Mesh) PlanFor(it *Intent, params map[string]string) *Plan {
 	p := &Plan{Known: true, Intent: it.ID, Template: TemplateString(it.Template), Params: params,
 		Replays: it.Replays, AIRuns: it.AIRuns, AvgTokens: it.AvgAITokens()}
-	p.Start = it.branches(Start)
+	p.Start = m.branches(it, Start)
 	ids := map[string]bool{}
 	for _, es := range it.Edges {
 		if es.From != Start {
@@ -109,7 +148,7 @@ func (m *Mesh) PlanFor(it *Intent, params map[string]string) *Plan {
 		if n == nil {
 			continue
 		}
-		p.Steps = append(p.Steps, PlanStep{Node: id, Name: n.Name, Script: Render(n.Script, params), Runs: n.Runs, Branches: it.branches(id)})
+		p.Steps = append(p.Steps, PlanStep{Node: id, Name: n.Name, Script: Render(n.Script, params), Runs: n.Runs, Branches: m.branches(it, id)})
 	}
 	switch {
 	case p.Complete:
@@ -133,45 +172,122 @@ func short(s string, n int) string {
 }
 
 func mermaidText(s string) string {
-	return strings.NewReplacer(`"`, "'", "[", "(", "]", ")", "{", "(", "}", ")", "|", "/", "<", "‹", ">", "›").Replace(s)
+	return strings.NewReplacer("#", "#35;", `"`, "'", "[", "(", "]", ")", "|", "/", "<", "‹", ">", "›").Replace(s)
+}
+
+// walk lists an intent's edge sets from START outwards, the successful
+// result of each step first, so that a drawing reads from top to bottom.
+func (it *Intent) walk() []*EdgeSet {
+	byFrom := map[string][]*EdgeSet{}
+	for _, es := range it.Edges {
+		byFrom[es.From] = append(byFrom[es.From], es)
+	}
+	rank := func(cond string) int {
+		switch cond {
+		case "":
+			return 0
+		case "exit:0":
+			return 1
+		}
+		return 2
+	}
+	for _, l := range byFrom {
+		sort.Slice(l, func(i, j int) bool {
+			if rank(l[i].Cond) != rank(l[j].Cond) {
+				return rank(l[i].Cond) < rank(l[j].Cond)
+			}
+			return l[i].Cond < l[j].Cond
+		})
+	}
+	var out []*EdgeSet
+	seen := map[string]bool{Start: true}
+	queue := []string{Start}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, es := range byFrom[cur] {
+			out = append(out, es)
+			for _, e := range es.To {
+				if e.To != End && !seen[e.To] {
+					seen[e.To] = true
+					queue = append(queue, e.To)
+				}
+			}
+		}
+	}
+	// Steps no path from START reaches any more.
+	var rest []string
+	for from := range byFrom {
+		if !seen[from] {
+			rest = append(rest, from)
+		}
+	}
+	sort.Strings(rest)
+	for _, from := range rest {
+		out = append(out, byFrom[from]...)
+	}
+	return out
+}
+
+// circled is the mark of the i-th pipeline in a drawing of several.
+func circled(i int) string {
+	if i >= 0 && i < 20 {
+		return string(rune('①' + i))
+	}
+	return fmt.Sprintf("(%d)", i+1)
 }
 
 // Mermaid draws one intent's pipeline (or, with a nil intent, the whole
 // map) as a Mermaid flowchart. Trusted edges are solid, edges still being
 // learned are dotted.
+//
+// In a drawing of several pipelines each one has a mark (①, ②, ...). A step
+// they share is drawn once, with a thick border, and so is an arrow they
+// share. Where they part after the same step and the same result, each
+// arrow carries the marks of the pipelines that take it.
 func (m *Mesh) Mermaid(only *Intent, params map[string]string) string {
-	var b strings.Builder
-	b.WriteString("flowchart TD\n")
 	intents := m.sortedIntents()
 	if only != nil {
 		intents = []*Intent{only}
 	}
-	drawn := map[string]bool{}
+	multi := len(intents) > 1
+	type arrow struct {
+		from, to, group, label string
+		trusted                bool
+		marks                  []string
+	}
+	var (
+		b        strings.Builder
+		arrows   []*arrow
+		byKey    = map[string]*arrow{}
+		targets  = map[string]map[string]bool{} // step and result -> where the pipelines go
+		takers   = map[string]map[string]bool{} // step and result -> the pipelines that pass
+		nodes    []string
+		users    = map[string]map[string]bool{} // step -> the pipelines that use it
+		endLines []string
+		user     string
+	)
 	node := func(id string) {
-		if drawn[id] || id == End {
+		if m.Nodes[id] == nil {
 			return
 		}
-		drawn[id] = true
-		if n := m.Nodes[id]; n != nil {
-			label := n.Name
-			if label == "" {
-				label = short(Render(n.Script, params), 44)
-			}
-			fmt.Fprintf(&b, "  %s[\"%s\"]\n", id, mermaidText(label))
+		if users[id] == nil {
+			users[id] = map[string]bool{}
+			nodes = append(nodes, id)
 		}
+		users[id][user] = true
 	}
-	for _, it := range intents {
-		start := "S_" + it.ID
-		end := "E_" + it.ID
-		fmt.Fprintf(&b, "  %s([\"%s\"])\n", start, mermaidText(short(TemplateString(it.Template), 50)))
-		hasEnd := false
-		keys := make([]string, 0, len(it.Edges))
-		for k := range it.Edges {
-			keys = append(keys, k)
+	b.WriteString("flowchart TD\n")
+	for i, it := range intents {
+		mark := ""
+		if multi {
+			mark = circled(i)
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			es := it.Edges[k]
+		start, end := "S_"+it.ID, "E_"+it.ID
+		fmt.Fprintf(&b, "  %s([\"%s\"])\n", start, mermaidText(strings.TrimSpace(mark+" "+short(TemplateString(it.Template), 50))))
+		hasEnd := false
+		user = it.ID
+		for _, es := range it.walk() {
 			from := es.From
 			if from == Start {
 				from = start
@@ -181,27 +297,73 @@ func (m *Mesh) Mermaid(only *Intent, params map[string]string) string {
 			for _, e := range es.To {
 				to := e.To
 				if to == End {
-					to, hasEnd = end, true
+					to = end
+					if !hasEnd {
+						hasEnd = true
+						endLines = append(endLines, fmt.Sprintf("  %s([\"%s\"])\n", end, strings.TrimSpace("done "+mark)))
+					}
 				} else {
 					node(to)
 				}
-				arrow, label := "-->", strings.TrimPrefix(es.Cond, "exit:0")
-				if es.Cond == "exit:0" {
-					label = "ok"
-				}
+				label := m.condText(es)
 				if !e.Trusted {
-					arrow = "-.->"
 					label = strings.TrimSpace(label + " learning " + fmt.Sprint(e.Seen) + "/" + fmt.Sprint(max(m.PromoteAfter, 1)))
 				}
-				if label == "" {
-					fmt.Fprintf(&b, "  %s %s %s\n", from, arrow, to)
-				} else {
-					fmt.Fprintf(&b, "  %s %s|\"%s\"| %s\n", from, arrow, mermaidText(label), to)
+				group := from + "\x00" + es.Cond
+				key := group + "\x00" + to + "\x00" + label + fmt.Sprint(e.Trusted)
+				a := byKey[key]
+				if a == nil {
+					a = &arrow{from: from, to: to, group: group, label: label, trusted: e.Trusted}
+					byKey[key] = a
+					arrows = append(arrows, a)
 				}
+				if mark != "" {
+					a.marks = append(a.marks, mark)
+				}
+				if targets[group] == nil {
+					targets[group], takers[group] = map[string]bool{}, map[string]bool{}
+				}
+				targets[group][to] = true
+				takers[group][it.ID] = true
 			}
 		}
-		if hasEnd {
-			fmt.Fprintf(&b, "  %s([\"done\"])\n", end)
+	}
+	for _, id := range nodes {
+		n := m.Nodes[id]
+		label := n.Name
+		if label == "" {
+			label = short(Render(n.Script, params), 44)
+		}
+		fmt.Fprintf(&b, "  %s[\"%s\"]\n", id, mermaidText(label))
+	}
+	for _, l := range endLines {
+		b.WriteString(l)
+	}
+	if multi {
+		var shared []string
+		for _, id := range nodes {
+			if len(users[id]) > 1 {
+				shared = append(shared, id)
+			}
+		}
+		if len(shared) > 0 {
+			b.WriteString("  classDef shared stroke-width:3px\n")
+			fmt.Fprintf(&b, "  class %s shared\n", strings.Join(shared, ","))
+		}
+	}
+	for _, a := range arrows {
+		label := a.label
+		if len(targets[a.group]) > 1 && len(takers[a.group]) > 1 {
+			label = strings.TrimSpace(label + " " + strings.Join(a.marks, ""))
+		}
+		line := "-->"
+		if !a.trusted {
+			line = "-.->"
+		}
+		if label == "" {
+			fmt.Fprintf(&b, "  %s %s %s\n", a.from, line, a.to)
+		} else {
+			fmt.Fprintf(&b, "  %s %s|\"%s\"| %s\n", a.from, line, mermaidText(label), a.to)
 		}
 	}
 	return b.String()
@@ -230,7 +392,11 @@ func (m *Mesh) Text(it *Intent, params map[string]string) string {
 		if when == "" {
 			when = "always"
 		}
-		return fmt.Sprintf("%-14s -> %s  [%s]", when, then, state)
+		line := fmt.Sprintf("%-14s -> %s  [%s]", when, then, state)
+		if br.Meaning != "" {
+			line += "  (" + short(br.Meaning, 90) + ")"
+		}
+		return line
 	}
 	b.WriteString("  START\n")
 	for _, br := range p.Start {
@@ -258,6 +424,8 @@ type Stats struct {
 	AIRuns      int   `json:"ai_runs"`
 	Assisted    int   `json:"assisted_runs"`
 	Replays     int   `json:"replayed_runs"`
+	StepsByMesh int   `json:"steps_by_scriptmesh"` // steps run from the map, without the AI
+	StepsByAI   int   `json:"steps_by_ai"`
 	SpentTokens int64 `json:"spent_tokens"`
 	SavedTokens int64 `json:"saved_tokens"`
 }
@@ -270,6 +438,8 @@ func (m *Mesh) Stats() Stats {
 		s.AIRuns += it.AIRuns
 		s.Assisted += it.Assisted
 		s.Replays += it.Replays
+		s.StepsByMesh += it.StepsByMesh
+		s.StepsByAI += it.StepsByAI
 		s.SpentTokens += it.SpentTokens
 		s.SavedTokens += it.SavedTokens
 		for _, es := range it.Edges {

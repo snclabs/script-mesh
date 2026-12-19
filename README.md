@@ -60,10 +60,86 @@ flowchart TD
 - An **intent** is a kind of request, such as `deploy {p1} to {p2}`, with its
   own path through the steps from start to end.
 - An **edge** says "after this step ended this way, that step came next".
-  The way a step ended is its exit code, optionally with a label read from
-  its output (`exit:1:conflict`), so one step can branch several ways.
+  A success is `exit:0`. A failure is told apart by more than its exit
+  code, because one code covers many reasons: by a label the AI gave it
+  (`exit:1:conflict`), or else by its error message (`exit:1:~3fa2c1`). So
+  one step can branch several ways, and a repair learned for one failure is
+  not replayed for another.
 - Every edge counts how often it was seen. It is **trusted**, and run without
   the AI, after `promote_after` sightings (2 by default).
+
+## Shared work, then different work
+
+Requests of different kinds often begin with the same work and part later.
+In the map a step is one node however many pipelines use it, so pipelines
+run together as far as they agree and split where they stop agreeing. Here
+three kinds of request, `test {svc}`, `build {svc}` and
+`deploy {svc} to {env}`, all pull, install and test first; then ③ is done,
+① builds, and ② builds, makes an image, rolls it out and checks its health.
+
+```mermaid
+flowchart TD
+  S_i_6968045328(["① build {svc}"])
+  S_i_754934f225(["② deploy {svc} to {env}"])
+  S_i_e76c574c69(["③ test {svc}"])
+  n_b77014c0ae["git pull"]
+  n_8fd637f786["install"]
+  n_9fd05238b3["rebase"]
+  n_91d3d25858["test"]
+  n_4ebe1e0f80["build"]
+  n_3633aacdaa["image"]
+  n_8f9592e3ac["roll out"]
+  n_6cf87e0cdd["health check"]
+  n_c0cc05dbb4["roll back"]
+  n_4dcef5079c["tell the team"]
+  E_i_6968045328(["done ①"])
+  E_i_754934f225(["done ②"])
+  E_i_e76c574c69(["done ③"])
+  classDef shared stroke-width:3px
+  class n_b77014c0ae,n_8fd637f786,n_9fd05238b3,n_91d3d25858,n_4ebe1e0f80 shared
+  S_i_6968045328 --> n_b77014c0ae
+  n_b77014c0ae -->|"ok"| n_8fd637f786
+  n_b77014c0ae -->|"exit:1:conflict"| n_9fd05238b3
+  n_8fd637f786 -->|"ok"| n_91d3d25858
+  n_9fd05238b3 -->|"ok"| n_8fd637f786
+  n_91d3d25858 -->|"ok ①②"| n_4ebe1e0f80
+  n_4ebe1e0f80 -->|"ok ①"| E_i_6968045328
+  S_i_754934f225 --> n_b77014c0ae
+  n_4ebe1e0f80 -->|"ok ②"| n_3633aacdaa
+  n_3633aacdaa -->|"ok"| n_8f9592e3ac
+  n_8f9592e3ac -->|"ok"| n_6cf87e0cdd
+  n_6cf87e0cdd -->|"ok"| E_i_754934f225
+  n_6cf87e0cdd -->|"exit:1 · health check failed: V on V answers N"| n_c0cc05dbb4
+  n_c0cc05dbb4 -->|"ok"| n_4dcef5079c
+  n_4dcef5079c -->|"ok"| E_i_754934f225
+  S_i_e76c574c69 --> n_b77014c0ae
+  n_91d3d25858 -->|"ok ③"| E_i_e76c574c69
+```
+
+- A **thick border** is a step several pipelines share. It is drawn once.
+- **①②③ on an arrow** show where pipelines part: after the same step with
+  the same result, ③ is done while ① and ② go on to build.
+- The **conflict branch** sits in the shared part. Whichever request meets a
+  merge conflict, the work is rebased and rejoins the pipeline at `install`.
+- The **failed health check** belongs to the deploy pipeline only. Nobody
+  stored it: the AI handled it twice (roll back, tell the team) and it
+  became a branch. Its label is the error message it stands for, with the
+  request's values as `V` and numbers as `N`; a different failure with the
+  same exit code is not this branch and goes to the AI.
+
+This is what `scriptmesh graph` printed after `scripts/demo_shared.py`, in
+which a stand-in script plays the project's tools
+([docs/evidence/shared.md](docs/evidence/shared.md)):
+
+| Request | Situation | Steps run | AI tool calls |
+|---|---|---|---|
+| `test api` | | 3 by ScriptMesh | 1 |
+| `build web` | | 4 by ScriptMesh | 1 |
+| `deploy api to staging` | | 7 by ScriptMesh | 1 |
+| `build api` | merge conflict | 5 by ScriptMesh | 1 |
+| `deploy api to prod` | health check fails, first time | 7 by ScriptMesh, 2 by the AI | 4 |
+| `deploy web to prod` | health check fails, second time | 7 by ScriptMesh, 2 by the AI | 4 |
+| `deploy billing to prod` | health check fails | **9 by ScriptMesh** | **1** |
 
 ## What it saves
 
@@ -163,7 +239,16 @@ scriptmesh stats
   AI, without an explicit go-ahead (`allow_destructive`), unless the
   configuration allows it.
 - A condition the map has not seen is not guessed at: the work goes back to
-  the AI.
+  the AI. That includes a failure with a known exit code and another error
+  message.
+- A pipeline may loop (check, repair, check again). When one run comes back
+  to the same script more than `max_repeats` times, ScriptMesh stops and
+  hands over instead of going round.
+- What looks like a secret (passwords, tokens, keys, credentials in URLs) is
+  cut out of step outputs before they are returned or stored. A script with
+  a secret written into it is run when the AI asks, but neither it nor its
+  run is remembered; a script that reads the secret from the environment
+  (`"$API_TOKEN"`) is. The map's files are readable by their owner only.
 - ScriptMesh runs scripts with the rights of the user who started it. It is
   a tool for the person or agent at the keyboard, not a sandbox.
 
@@ -175,17 +260,19 @@ scriptmesh stats
 |---|---|---|
 | `promote_after` | 2 | sightings before a step is run without the AI |
 | `max_steps` | 50 | bound on one run (pipelines may loop) |
+| `max_repeats` | 3 | how often one run may run the same script before ScriptMesh hands over |
 | `step_timeout_seconds` | 600 | a script running longer is stopped |
 | `shell` | `["sh", "-c"]` (`cmd /C` on Windows) | how scripts are run |
 | `work_dir` | where scriptmesh was started | where scripts run |
 | `allow_destructive` | false | run destructive-looking scripts without asking |
 
 The map is `mesh.json`, a readable JSON file; finished runs are logged in
-`runs.jsonl`.
+`runs.jsonl`. A continuation seen once and not again for 30 days is dropped,
+and so is a run nobody finished for 7 days.
 
 ## Status
 
-Version 0.1.0. Standard library only, no dependencies; builds for Linux,
+Version 0.2.0. Standard library only, no dependencies; builds for Linux,
 macOS and Windows. Tests and the demo ran on Linux; nothing was run on macOS
 or Windows, and no run with a real AI model is recorded
 ([docs/evidence](docs/evidence/README.md)).

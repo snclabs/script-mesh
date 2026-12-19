@@ -43,7 +43,12 @@ type Run struct {
 	Cond     string            `json:"cond"`
 	Steps    []mesh.Step       `json:"steps"`
 	Created  time.Time         `json:"created"`
+	// NoLearn says why this run must not be added to the map.
+	NoLearn string `json:"no_learn,omitempty"`
 }
+
+// AbandonedAfter is how long a run nobody finished is kept.
+const AbandonedAfter = 7 * 24 * time.Hour
 
 // StepReport is one step as told to the AI.
 type StepReport struct {
@@ -127,6 +132,7 @@ func (s *Service) Begin(ctx context.Context, request string, o BeginOptions) (*R
 	if err != nil {
 		return nil, err
 	}
+	s.Store.PruneRuns(AbandonedAfter)
 	run := &Run{ID: newID(), Request: request, Cur: mesh.Start, Created: s.Now()}
 	var it *mesh.Intent
 	unsafe := false
@@ -210,6 +216,7 @@ func stepReport(st mesh.Step, node string) StepReport {
 func (s *Service) advance(ctx context.Context, m *mesh.Mesh, run *Run, allowDestructive bool) (*Report, error) {
 	rep := s.report(m, run, StatusHandoff)
 	it := m.Intents[run.IntentID]
+	looped := ""
 	for it != nil {
 		if len(run.Steps) >= s.Config.MaxSteps {
 			rep.Next = fmt.Sprintf("The run reached max_steps (%d). Finish it with mesh_finish (success false if the request is not done).", s.Config.MaxSteps)
@@ -239,9 +246,16 @@ func (s *Service) advance(ctx context.Context, m *mesh.Mesh, run *Run, allowDest
 			rep.Next = "The next script of the pipeline looks destructive. If the user agrees, call mesh_continue with allow_destructive true; otherwise handle this step yourself or finish the run."
 			return rep, s.Store.SaveRun(run.ID, run)
 		}
+		// A pipeline may loop ("failed, repair, try again"), but one that
+		// keeps coming back to the same script is not getting anywhere.
+		if times(run, script) >= s.Config.MaxRepeats {
+			looped = script
+			break
+		}
 		res := s.Runner.Run(ctx, script)
-		st := mesh.Step{Script: script, Name: n.Name, Exit: res.Exit, Output: tailOf(res.Output, 4<<10), Ms: res.Ms, Source: "replay",
-			Cond: mesh.Classify(n.Checks, res.Exit, res.Output)}
+		out := mesh.Redact(res.Output)
+		st := mesh.Step{Script: script, Name: n.Name, Exit: res.Exit, Output: tailOf(out, 4<<10), Ms: res.Ms, Source: "replay",
+			Cond: mesh.Classify(n.Checks, res.Exit, out, run.Params)}
 		run.Steps = append(run.Steps, st)
 		run.Cur, run.Cond = n.ID, st.Cond
 		rep.Ran = append(rep.Ran, stepReport(st, n.ID))
@@ -251,6 +265,8 @@ func (s *Service) advance(ctx context.Context, m *mesh.Mesh, run *Run, allowDest
 	}
 	trim(rep)
 	switch {
+	case looped != "":
+		rep.Next = fmt.Sprintf("The pipeline came back to %q, which already ran %d times in this run: it looks like a loop that is not getting anywhere, so ScriptMesh stops here. Look at the last outputs and go on yourself with mesh_exec or mesh_record, or call mesh_finish with success false.", looped, s.Config.MaxRepeats)
 	case it == nil:
 		rep.Next = "Do the request yourself: run each script with mesh_exec (or report what you ran with mesh_record), then call mesh_finish."
 	case len(run.Steps) == 0:
@@ -260,6 +276,17 @@ func (s *Service) advance(ctx context.Context, m *mesh.Mesh, run *Run, allowDest
 		rep.Next = fmt.Sprintf("The map ends after %q, which ended with %s. Continue from here yourself with mesh_exec or mesh_record; call mesh_continue when status says ready, and mesh_finish when the request is done.", last.Script, last.Cond)
 	}
 	return rep, s.Store.SaveRun(run.ID, run)
+}
+
+// times counts how often a script already ran in a run.
+func times(run *Run, script string) int {
+	n := 0
+	for _, st := range run.Steps {
+		if st.Script == script {
+			n++
+		}
+	}
+	return n
 }
 
 // trim shortens the outputs of all but the last step ScriptMesh ran in one
@@ -300,7 +327,14 @@ func (s *Service) add(m *mesh.Mesh, run *Run, st mesh.Step) (string, mesh.Step) 
 		checks = append(append([]mesh.Check{}, n.Checks...), st.Checks...)
 	}
 	st.Source = "ai"
-	st.Cond = mesh.Classify(checks, st.Exit, st.Output)
+	st.Output = mesh.Redact(st.Output)
+	if mesh.HasSecret(st.Script) {
+		// The map keeps scripts as written. One with a secret in it is not
+		// kept, and neither is the run it belongs to.
+		run.NoLearn = "a script had what looks like a secret written into it"
+		st.Script = mesh.Redact(st.Script)
+	}
+	st.Cond = mesh.Classify(checks, st.Exit, st.Output, run.Params)
 	st.Output = tailOf(st.Output, 4<<10)
 	run.Steps = append(run.Steps, st)
 	run.Cur, run.Cond = id, st.Cond
@@ -362,7 +396,7 @@ func (s *Service) Record(runID string, steps []Recorded) (*Report, error) {
 
 func (s *Service) finish(run *Run, success bool, tokens int64) (*mesh.Learned, error) {
 	tr := &mesh.Trace{Request: run.Request, IntentID: run.IntentID, Params: run.Params, AliasOf: run.AliasOf,
-		Steps: run.Steps, Finished: success && len(run.Steps) > 0, Tokens: tokens, At: s.Now()}
+		Steps: run.Steps, Finished: success && len(run.Steps) > 0 && run.NoLearn == "", Tokens: tokens, At: s.Now()}
 	if run.AliasOf != "" {
 		tr.IntentID = ""
 	}
@@ -395,6 +429,8 @@ func (s *Service) Finish(runID string, success bool, tokens int64) (*Report, err
 	switch {
 	case !success:
 		rep.Next = "Recorded as not successful: the pipeline was not changed."
+	case run.NoLearn != "":
+		rep.Next = "Not added to the map: " + run.NoLearn + ", and the map keeps scripts as written. Read the secret from the environment in the script (for example \"$API_TOKEN\") and the steps can be remembered."
 	case len(learned.Promoted) > 0:
 		rep.Next = fmt.Sprintf("Learned. %d step(s) are now run by ScriptMesh without the AI.", len(learned.Promoted))
 	default:

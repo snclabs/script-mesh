@@ -32,6 +32,13 @@ check "$(test -f report.txt && echo yes)" yes "the scripts really ran"
 check "$("$BIN" explain "make a report" | grep -c '\[trusted\]')" 3 "explain shows three trusted edges"
 check "$("$BIN" graph | head -1)" "flowchart TD" "graph prints Mermaid"
 check "$("$BIN" stats --json | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["replayed_runs"], s["saved_tokens"])')" "1 500" "stats: one run alone, 500 tokens saved"
+check "$("$BIN" stats --json | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["steps_by_ai"], s["steps_by_scriptmesh"])')" "4 2" "stats: four steps decided by the AI, two run from the map"
+set +e
+"$BIN" teach "call the api" --trust -- 'curl -H "Authorization: Bearer abc123def456ghi789" https://api.example/v1' >/dev/null 2>err.txt
+code=$?
+set -e
+check "$([ "$code" -ne 0 ] && ! grep -q abc123def456ghi789 err.txt && echo refused)" refused "a script with a secret written into it is not stored"
+check "$(stat -c %a "$SCRIPTMESH_HOME/mesh.json" 2>/dev/null || stat -f %Lp "$SCRIPTMESH_HOME/mesh.json")" 600 "the map is readable by its owner only"
 "$BIN" teach "say {word}" --trust -- "echo {{word}}" >/dev/null
 check "$("$BIN" run "say hello" | grep -c '| hello')" 1 "a taught template runs with a new value"
 set +e

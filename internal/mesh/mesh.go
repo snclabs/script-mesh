@@ -51,15 +51,18 @@ type Check struct {
 
 // Node is one script step.
 type Node struct {
-	ID       string    `json:"id"`
-	Script   string    `json:"script"`
-	Name     string    `json:"name,omitempty"`
-	Checks   []Check   `json:"checks,omitempty"`
-	Runs     int       `json:"runs"`
-	Failures int       `json:"failures"`
-	TotalMs  int64     `json:"total_ms"`
-	Created  time.Time `json:"created"`
-	LastRun  time.Time `json:"last_run"`
+	ID     string  `json:"id"`
+	Script string  `json:"script"`
+	Name   string  `json:"name,omitempty"`
+	Checks []Check `json:"checks,omitempty"`
+	// Signals keeps, for each failure signature seen at this node, the
+	// normalized error line it stands for, so a branch can be read.
+	Signals  map[string]string `json:"signals,omitempty"`
+	Runs     int               `json:"runs"`
+	Failures int               `json:"failures"`
+	TotalMs  int64             `json:"total_ms"`
+	Created  time.Time         `json:"created"`
+	LastRun  time.Time         `json:"last_run"`
 }
 
 // Edge is one observed continuation.
@@ -75,6 +78,9 @@ type EdgeSet struct {
 	From string  `json:"from"`
 	Cond string  `json:"cond"`
 	To   []*Edge `json:"to"`
+	// CatchAll marks a branch the AI stored for an exit code whatever the
+	// error message: it is used when no branch fits the message exactly.
+	CatchAll bool `json:"catch_all,omitempty"`
 }
 
 // Intent is one kind of request and its pipeline.
@@ -84,12 +90,14 @@ type Intent struct {
 	Example  string              `json:"example"`
 	Edges    map[string]*EdgeSet `json:"edges"`
 
-	AIRuns      int       `json:"ai_runs"`      // runs planned entirely by the AI
-	Assisted    int       `json:"assisted"`     // runs partly replayed, partly planned
-	Replays     int       `json:"replays"`      // runs replayed without the AI
-	AITokens    int64     `json:"ai_tokens"`    // tokens spent by the AI runs
-	SpentTokens int64     `json:"spent_tokens"` // tokens spent by all runs
-	SavedTokens int64     `json:"saved_tokens"` // against the average AI run
+	AIRuns      int       `json:"ai_runs"`       // runs planned entirely by the AI
+	Assisted    int       `json:"assisted"`      // runs partly replayed, partly planned
+	Replays     int       `json:"replays"`       // runs replayed without the AI
+	StepsByMesh int       `json:"steps_by_mesh"` // steps ScriptMesh ran from the map
+	StepsByAI   int       `json:"steps_by_ai"`   // steps the AI decided
+	AITokens    int64     `json:"ai_tokens"`     // tokens spent by the AI runs
+	SpentTokens int64     `json:"spent_tokens"`  // tokens spent by all runs
+	SavedTokens int64     `json:"saved_tokens"`  // against the average AI run
 	Created     time.Time `json:"created"`
 	LastUsed    time.Time `json:"last_used"`
 }
@@ -198,10 +206,11 @@ func NodeID(script string) string {
 var safeValue = regexp.MustCompile(`^[\pL\pN_.:/@=+,-]{1,200}$`)
 
 // SafeValue reports whether a slot value may be put into a script: letters,
-// digits and a few separators only, and not starting like an option. A
-// request with any other value is not replayed.
+// digits and a few separators only, not starting like an option, and with
+// no ".." that could climb out of a directory. A request with any other
+// value is not replayed.
 func SafeValue(v string) bool {
-	return safeValue.MatchString(v) && !strings.HasPrefix(v, "-")
+	return safeValue.MatchString(v) && !strings.HasPrefix(v, "-") && !strings.Contains(v, "..")
 }
 
 // slots returns how many slots a template has.
@@ -367,16 +376,91 @@ func Abstract(script string, params map[string]string) string {
 
 // ---- conditions and edges -------------------------------------------------------
 
-// Classify names how a step ended: "exit:0", or "exit:1:conflict" when one
-// of the checks matches the output.
-func Classify(checks []Check, exit int, output string) string {
+var (
+	sigAnsi   = regexp.MustCompile("\x1b\\[[0-9;?]*[A-Za-z]")
+	sigQuoted = regexp.MustCompile("'[^']*'|\"[^\"]*\"|`[^`]*`")
+	sigPath   = regexp.MustCompile(`[^\s:,;()=]*[/\\][^\s:,;()=]*`)
+	sigFile   = regexp.MustCompile(`\b[\w-]+\.[a-z][a-z0-9]{0,4}\b`)
+	sigHex    = regexp.MustCompile(`\b[0-9a-f]{7,}\b`)
+	sigNumber = regexp.MustCompile(`[0-9]+`)
+)
+
+// Signature reduces an error output to what tells one failure from
+// another: its last three lines, without the parts that change from run to
+// run (quoted names become Q, paths and file names P, numbers and ids N,
+// and the values of the request's slots V, so that "api is not healthy" and
+// "web is not healthy" are one failure of "deploy {p1}"). Two runs that
+// fail for the same reason get the same signature; a different reason gets
+// a different one.
+func Signature(output string, params map[string]string) string {
+	values := make([]string, 0, len(params))
+	for _, v := range params {
+		if v != "" {
+			values = append(values, strings.ToLower(v))
+		}
+	}
+	sort.Slice(values, func(i, j int) bool {
+		if len(values[i]) != len(values[j]) {
+			return len(values[i]) > len(values[j])
+		}
+		return values[i] < values[j]
+	})
+	lines := strings.Split(sigAnsi.ReplaceAllString(output, ""), "\n")
+	var last []string
+	for i := len(lines) - 1; i >= 0 && len(last) < 3; i-- {
+		l := strings.ToLower(strings.TrimSpace(lines[i]))
+		if l == "" {
+			continue
+		}
+		for _, v := range values {
+			l, _ = replaceToken(l, v, "V")
+		}
+		l = sigQuoted.ReplaceAllString(l, "Q")
+		l = sigPath.ReplaceAllString(l, "P")
+		l = sigFile.ReplaceAllString(l, "P")
+		l = sigHex.ReplaceAllString(l, "N")
+		l = sigNumber.ReplaceAllString(l, "N")
+		last = append([]string{strings.Join(strings.Fields(l), " ")}, last...)
+	}
+	sig := strings.Join(last, " | ")
+	if r := []rune(sig); len(r) > 240 {
+		sig = string(r[len(r)-240:])
+	}
+	return sig
+}
+
+func sigTag(sig string) string {
+	sum := sha256.Sum256([]byte(sig))
+	return "~" + hex.EncodeToString(sum[:3])
+}
+
+// Classify names how a step ended. A success is "exit:0". A failure is told
+// apart by more than its exit code, because one code covers many reasons:
+// "exit:1:conflict" when one of the node's checks matches the output, else
+// "exit:1:~3fa2c1" from the signature of the error message, else "exit:1"
+// when there was no output.
+func Classify(checks []Check, exit int, output string, params map[string]string) string {
 	cond := fmt.Sprintf("exit:%d", exit)
 	for _, c := range checks {
 		if re, err := regexp.Compile(c.Pattern); err == nil && re.MatchString(output) {
 			return cond + ":" + c.Label
 		}
 	}
+	if exit != 0 {
+		if sig := Signature(output, params); sig != "" {
+			return cond + ":" + sigTag(sig)
+		}
+	}
 	return cond
+}
+
+// generic is the condition without its failure signature: "exit:1:~3fa2c1"
+// -> "exit:1". Other conditions have none.
+func generic(cond string) (string, bool) {
+	if i := strings.Index(cond, ":~"); i > 0 {
+		return cond[:i], true
+	}
+	return "", false
 }
 
 func edgeKey(from, cond string) string { return from + "|" + cond }
@@ -385,7 +469,20 @@ func edgeKey(from, cond string) string { return from + "|" + cond }
 // nil when the map does not know one. When several are trusted, the one
 // seen most often (then most recently) is taken.
 func (it *Intent) Next(from, cond string) *Edge {
-	es := it.Edges[edgeKey(from, cond)]
+	if e := trusted(it.Edges[edgeKey(from, cond)]); e != nil {
+		return e
+	}
+	// No trusted branch for this exact error message: a branch the AI
+	// stored for the exit code as a whole applies.
+	if g, ok := generic(cond); ok {
+		if es := it.Edges[edgeKey(from, g)]; es != nil && es.CatchAll {
+			return trusted(es)
+		}
+	}
+	return nil
+}
+
+func trusted(es *EdgeSet) *Edge {
 	if es == nil {
 		return nil
 	}

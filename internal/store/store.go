@@ -27,6 +27,10 @@ type Config struct {
 	PromoteAfter int `json:"promote_after"`
 	// MaxSteps bounds one run (pipelines may loop).
 	MaxSteps int `json:"max_steps"`
+	// MaxRepeats is how often one run may run the same script before
+	// ScriptMesh stops replaying and hands over: a pipeline that keeps
+	// coming back to the same step is not getting anywhere.
+	MaxRepeats int `json:"max_repeats"`
 	// StepTimeoutSeconds stops a script that runs too long.
 	StepTimeoutSeconds int `json:"step_timeout_seconds"`
 	// Shell runs the scripts, e.g. ["bash", "-lc"]. Empty: sh -c (cmd /C on Windows).
@@ -40,7 +44,7 @@ type Config struct {
 
 // DefaultConfig returns the defaults.
 func DefaultConfig() Config {
-	return Config{PromoteAfter: 2, MaxSteps: 50, StepTimeoutSeconds: 600}
+	return Config{PromoteAfter: 2, MaxSteps: 50, MaxRepeats: 3, StepTimeoutSeconds: 600}
 }
 
 // Store is one directory.
@@ -48,8 +52,13 @@ type Store struct{ Dir string }
 
 // Open returns the store in dir, creating the directory.
 func Open(dir string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(dir, "pending"), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "pending"), 0o700); err != nil {
 		return nil, err
+	}
+	// The files hold scripts and their outputs: for the owner only.
+	os.Chmod(filepath.Join(dir, "pending"), 0o700)
+	for _, f := range []string{"mesh.json", "runs.jsonl"} {
+		os.Chmod(filepath.Join(dir, f), 0o600)
 	}
 	return &Store{Dir: dir}, nil
 }
@@ -75,6 +84,9 @@ func (s *Store) Config() (Config, error) {
 	if c.MaxSteps < 1 {
 		c.MaxSteps = 50
 	}
+	if c.MaxRepeats < 1 {
+		c.MaxRepeats = 3
+	}
 	return c, nil
 }
 
@@ -87,7 +99,7 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o640); err != nil {
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -129,7 +141,7 @@ func (s *Store) Load() (*mesh.Mesh, error) {
 func (s *Store) lock() (func(), error) {
 	p := s.path("mesh.lock")
 	for i := 0; ; i++ {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			f.Close()
 			return func() { os.Remove(p) }, nil
@@ -195,17 +207,38 @@ func (s *Store) DeleteRun(id string) {
 	}
 }
 
+// PruneRuns removes runs in progress that nobody touched for maxAge: runs
+// that were started and never finished.
+func (s *Store) PruneRuns(maxAge time.Duration) int {
+	entries, err := os.ReadDir(filepath.Join(s.Dir, "pending"))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil || e.IsDir() || time.Since(info.ModTime()) < maxAge {
+			continue
+		}
+		if os.Remove(filepath.Join(s.Dir, "pending", e.Name())) == nil {
+			n++
+		}
+	}
+	return n
+}
+
 // AppendTrace adds a finished run to runs.jsonl.
 func (s *Store) AppendTrace(tr *mesh.Trace) error {
 	b, err := json.Marshal(tr)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(s.path("runs.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	f, err := os.OpenFile(s.path("runs.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	f.Chmod(0o600) // a log written by an earlier version may be readable by others
 	_, err = f.Write(append(b, '\n'))
 	return err
 }

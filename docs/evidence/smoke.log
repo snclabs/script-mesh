@@ -6,6 +6,9 @@ ok    the scripts really ran
 ok    explain shows three trusted edges
 ok    graph prints Mermaid
 ok    stats: one run alone, 500 tokens saved
+ok    stats: four steps decided by the AI, two run from the map
+ok    a script with a secret written into it is not stored
+ok    the map is readable by its owner only
 ok    a taught template runs with a new value
 ok    an unsafe value is not put into a script
 ok    forget removes an intent

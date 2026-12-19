@@ -13,20 +13,20 @@ Pipeline for 'package the docs' after these runs (complete without the AI: True)
 flowchart TD
   S_i_0a1f8f0fff(["package the docs"])
   n_57af8976c8["test -f notes.txt"]
-  S_i_0a1f8f0fff --> n_57af8976c8
   n_04530fa001["mkdir -p out"]
-  n_c796c402b9["cp notes.txt out/notes.txt"]
-  n_04530fa001 -->|"ok"| n_c796c402b9
   n_079b997c38["write placeholder notes"]
-  n_079b997c38 -->|"ok"| n_04530fa001
+  n_c796c402b9["cp notes.txt out/notes.txt"]
+  n_6f0430fe6b["tar czf docs.tgz out"]
   n_1f5ba38645["wc -c docs.tgz"]
-  n_1f5ba38645 -->|"ok"| E_i_0a1f8f0fff
+  E_i_0a1f8f0fff(["done"])
+  S_i_0a1f8f0fff --> n_57af8976c8
   n_57af8976c8 -->|"ok"| n_04530fa001
   n_57af8976c8 -->|"exit:1"| n_079b997c38
-  n_6f0430fe6b["tar czf docs.tgz out"]
-  n_6f0430fe6b -->|"ok"| n_1f5ba38645
+  n_04530fa001 -->|"ok"| n_c796c402b9
+  n_079b997c38 -->|"ok"| n_04530fa001
   n_c796c402b9 -->|"ok"| n_6f0430fe6b
-  E_i_0a1f8f0fff(["done"])
+  n_6f0430fe6b -->|"ok"| n_1f5ba38645
+  n_1f5ba38645 -->|"ok"| E_i_0a1f8f0fff
 ```
 
 Map: 1 intent, 6 steps, 8 of 8 edges trusted; runs: 2 by the AI, 2 shared, 2 by ScriptMesh alone.

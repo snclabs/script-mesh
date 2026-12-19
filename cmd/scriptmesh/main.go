@@ -22,7 +22,7 @@ import (
 )
 
 // Set at build time with -ldflags "-X main.version=...".
-var version = "0.1.0"
+var version = "0.2.0"
 
 const usage = `scriptmesh - a map of the script pipelines an AI runs, replayed without the AI
 
@@ -402,6 +402,7 @@ func dispatch(cmd string, args []string) (int, error) {
 		}
 		fmt.Printf("map:   %d intents, %d steps (%d shared by several pipelines), %d of %d edges trusted\n", s.Intents, s.Nodes, s.SharedNodes, s.Trusted, s.Edges)
 		fmt.Printf("runs:  %d by the AI, %d shared, %d by ScriptMesh alone\n", s.AIRuns, s.Assisted, s.Replays)
+		fmt.Printf("steps: %d decided by the AI, %d run by ScriptMesh from the map\n", s.StepsByAI, s.StepsByMesh)
 		fmt.Printf("tokens: %d spent, about %d saved\n", s.SpentTokens, s.SavedTokens)
 		return 0, nil
 

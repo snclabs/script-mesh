@@ -105,6 +105,16 @@ func (m *Mesh) siblings(toks []string) []sibling {
 // not), and "" when the run proves neither.
 func (m *Mesh) proves(sb sibling, toks []string, tr *Trace) string {
 	it := sb.it
+	// The same word at two differing positions could stand for two
+	// different values: that proves nothing.
+	seenOld := map[string]bool{}
+	for _, pos := range sb.diff {
+		w := fold(it.Template[pos].Text)
+		if seenOld[w] {
+			return ""
+		}
+		seenOld[w] = true
+	}
 	params := map[string]string{}
 	for i, tok := range it.Template {
 		if tok.Slot != "" {
@@ -131,7 +141,7 @@ func (m *Mesh) proves(sb sibling, toks []string, tr *Trace) string {
 		if want != s.Script {
 			return ""
 		}
-		cur, cond = n.ID, Classify(n.Checks, s.Exit, s.Output)
+		cur, cond = n.ID, Classify(n.Checks, s.Exit, s.Output, tr.Params)
 	}
 	if e := it.Next(cur, cond); e == nil || e.To != End {
 		return ""
@@ -317,7 +327,14 @@ func (m *Mesh) Learn(tr *Trace) *Learned {
 	}
 	out.Intent, out.Template = it.ID, TemplateString(it.Template)
 
-	// Token accounts.
+	// Who did how many steps, and the token accounts.
+	for _, s := range tr.Steps {
+		if s.Source == "replay" {
+			it.StepsByMesh++
+		} else {
+			it.StepsByAI++
+		}
+	}
 	baseline := it.AvgAITokens()
 	it.LastUsed = now
 	it.SpentTokens += tr.Tokens
@@ -362,13 +379,48 @@ func (m *Mesh) Learn(tr *Trace) *Learned {
 		}
 		cur, cond = n.ID, s.Cond
 		if cond == "" {
-			cond = Classify(n.Checks, s.Exit, s.Output)
+			cond = Classify(n.Checks, s.Exit, s.Output, params)
+		}
+		if _, isSig := generic(cond); isSig {
+			if n.Signals == nil {
+				n.Signals = map[string]string{}
+			}
+			if sig := Signature(s.Output, params); sig != "" {
+				n.Signals[cond] = sig
+			}
 		}
 	}
 	if _, promoted := m.bump(it, cur, cond, End, now); promoted {
 		out.Promoted = append(out.Promoted, edgeLabel(cur, cond, End))
 	}
+	m.forgetStale(it, now)
 	return out
+}
+
+// StaleAfter is how long a continuation seen too rarely to be trusted is
+// kept. Scripts that differ on every run (an id from an earlier output, a
+// date) would otherwise pile up as steps nobody will run again.
+const StaleAfter = 30 * 24 * time.Hour
+
+func (m *Mesh) forgetStale(it *Intent, now time.Time) {
+	changed := false
+	for k, es := range it.Edges {
+		kept := es.To[:0]
+		for _, e := range es.To {
+			if e.Trusted || now.Sub(e.LastSeen) < StaleAfter {
+				kept = append(kept, e)
+			} else {
+				changed = true
+			}
+		}
+		es.To = kept
+		if len(es.To) == 0 {
+			delete(it.Edges, k)
+		}
+	}
+	if changed {
+		m.prune()
+	}
 }
 
 func edgeLabel(from, cond, to string) string {

@@ -33,6 +33,9 @@ For a request that needs shell commands:
 2. After your own steps, when the reply says status "ready", call mesh_continue: ScriptMesh runs the rest it knows.
 3. When the request is done call mesh_finish (success true/false, and the tokens you spent if you know). The steps you did are then in the map; after they were seen often enough, ScriptMesh does them alone.
 
+A step's "cond" says how it ended. A failure carries more than its exit code, because one code covers many reasons: exit:1:~3fa2c1 stands for one error message, so a repair learned for one failure is not replayed for another. Give a step "checks" (a label and a pattern) to name an outcome yourself.
+Outputs are returned with what looks like a secret cut out. Do not write a secret into a script (use "$NAME" from the environment): such a script, and the run it is in, is not remembered.
+
 mesh_explain shows, without running anything, the layout of what ScriptMesh would do for a request: the steps, the branch taken for each outcome, and where it hands over to you. mesh_graph draws the map.
 When you recognize a request as one of the known intents (mesh_intents) in other words, pass same_as and params to mesh_run.
 When you know a sequence of scripts is routine, store it at once with mesh_teach; store what follows a step under a condition with mesh_extend.`
@@ -242,8 +245,8 @@ func New(svc *session.Service, version string) *Server {
 				})
 				return out, err
 			}},
-		{Name: "mesh_extend", Description: "Store what follows a step: after node `after` of an intent ends with `when` (e.g. exit:1, or exit:1:conflict), run these scripts, then go on at `then` (a node id, END, or empty to hand the rest to you).",
-			InputSchema: obj([]string{"intent", "after"}, map[string]any{"intent": str("intent id"), "after": str("node id, or START"), "when": str("how that node ended; default exit:0"),
+		{Name: "mesh_extend", Description: "Store what follows a step: after node `after` of an intent ends with `when`, run these scripts, then go on at `then` (a node id, END, or empty to hand the rest to you).",
+			InputSchema: obj([]string{"intent", "after"}, map[string]any{"intent": str("intent id"), "after": str("node id, or START"), "when": str("how that node ended; default exit:0. A failure: the cond reported for the step (exit:1:~3fa2c1 is one error message, exit:1:conflict a check of yours), or the exit code alone (exit:1) for every other failure with that code"),
 				"steps": map[string]any{"type": "array", "items": stepSchema}, "then": str("node id to rejoin, END, or empty"), "trust": boolean("run it without you from now on")}),
 			call: func(ctx context.Context, a json.RawMessage) (any, error) {
 				var in struct {
@@ -278,7 +281,7 @@ func New(svc *session.Service, version string) *Server {
 				err := s.Svc.Store.Update(func(m *mesh.Mesh) error { ok = m.Forget(in.Intent); return nil })
 				return map[string]any{"forgotten": ok}, err
 			}},
-		{Name: "mesh_stats", Description: "What the map holds and what it saved: intents, steps, runs done by you, shared, and by ScriptMesh alone, and tokens saved when you reported them.",
+		{Name: "mesh_stats", Description: "What the map holds and what it saved: intents, steps, runs done by you, shared, and by ScriptMesh alone, steps you decided and steps ScriptMesh ran from the map, and tokens saved when you reported them.",
 			InputSchema: obj(nil, map[string]any{}),
 			call: func(ctx context.Context, a json.RawMessage) (any, error) {
 				m, err := s.Svc.Store.Load()

@@ -29,8 +29,13 @@ Every tool result is one JSON text. A tool's own failure is a result with
 
 With `handoff` and `blocked` the report carries `plan`: the layout of the
 intent's pipeline (steps, branches with their conditions and whether each is
-trusted, the main path). Outputs of earlier successful steps are shortened to
-their last 600 bytes; the last step keeps up to 4 KB.
+trusted, the main path; a branch for one error message carries `meaning`,
+the message). Outputs of earlier successful steps are shortened to their
+last 600 bytes; the last step keeps up to 4 KB. What looks like a secret is
+cut out of every output.
+
+A `handoff` can also mean that the pipeline came back to the same script
+`max_repeats` times: `next` says so, and the AI decides how to go on.
 
 ### mesh_exec
 `{run_id, script, name?, checks?, allow_destructive?}` → a report for that
@@ -49,7 +54,8 @@ call `mesh_continue`, or `mesh_finish` when the pipeline ends there) or
 `{run_id, success, tokens?}` → a report with `learned`: the intent, whether
 it is new, a template that was proven (`generalized`), an alias that was
 added, new nodes, the edges that are now trusted (`promoted`), and tokens
-saved.
+saved. A run in which a script had a secret written into it is finished
+without being added to the map; `next` says so.
 
 ### mesh_explain
 `{request}` → the plan for a request without running anything, with a
@@ -57,7 +63,10 @@ Mermaid `diagram`. `known: false` when the map has no pipeline for it.
 
 ### mesh_graph, mesh_intents, mesh_stats
 The whole map as Mermaid (optionally one `intent`), the list of intents, and
-the counts.
+the counts. In the drawing of the whole map each pipeline has a mark (①, ②,
+...); a step several pipelines share is drawn once with a thick border, and
+where pipelines part after the same step and result, each arrow carries the
+marks of those that take it.
 
 ### mesh_teach
 `{request, steps: [{script, name?, checks?}], trust?}` stores a pipeline.
@@ -67,6 +76,14 @@ The request may be a template: `ship {pkg}` with scripts using `{{pkg}}`.
 `{intent, after, when?, steps?, then?, trust?}` stores what follows node
 `after` (or `START`) when it ends with `when` (default `exit:0`): the steps,
 then `then` (a node id, `END`, or empty to hand over to the AI).
+
+`when` for a failure is the `cond` reported for the step: `exit:1:conflict`
+(a check), `exit:1:~3fa2c1` (one error message), or the exit code alone,
+`exit:1`, which stands for every failure with that code that has no branch
+of its own.
+
+Neither tool stores a script with a secret written into it; the error says
+so without repeating the secret.
 
 ### mesh_forget
 `{intent}` removes an intent and the nodes only it used.
