@@ -2,7 +2,7 @@
 
 **AI가 실행하는 스크립트 파이프라인의 지도. 같은 일을 AI가 두 번 계획하지 않게 합니다.**
 
-[English](README.md)
+[웹사이트](https://snclabs.github.io/script-mesh/) · [English](README.md)
 
 AI는 요청을 수행할 때 셸 스크립트를 하나씩 실행하고, 직전 결과를 보고 다음 단계를
 정합니다. 전에 해 본 요청이라면 이 계획 과정은 매번 같고, 매번 토큰이 듭니다.

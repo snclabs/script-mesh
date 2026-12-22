@@ -2,7 +2,7 @@
 
 **A map of the script pipelines your AI runs, so the AI does not have to plan the same work twice.**
 
-[한국어](README.ko.md)
+[Website](https://snclabs.github.io/script-mesh/) · [한국어](README.ko.md)
 
 When an AI carries out a request it runs shell scripts, one after the other,
 deciding each next step from the result of the last. For a request it has
